@@ -1,0 +1,22 @@
+name: liinc
+services:
+  web:
+    build: .
+    environment:
+      LIINC_BASE_URL: ${LIINC_BASE_URL:-http://localhost:8000}
+      LIINC_DOMAINS: ${LIINC_DOMAINS:-}
+      LIINC_DB: /srv/runtime/liinc.sqlite3
+    ports:
+      - "127.0.0.1:${LIINC_PORT:-8000}:8000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    volumes:
+      - data:/srv/runtime
+    init: true
+    restart: unless-stopped
+volumes:
+  data:

@@ -171,3 +171,14 @@ cython_debug/
 
 # Built Visual Studio Code Extensions
 *.vsix
+# liinc
+runtime/
+*.sqlite*
+*.backup
+.env.*
+!.env.example
+*.db
+.venv/
+.ruff_cache/
+
+private/

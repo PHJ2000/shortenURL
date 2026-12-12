@@ -1,10 +1,263 @@
-import redis
-import config
+"""Small, single-owner SQLite store. All writers reserve a transaction before reading."""
 
-_redis_client = redis.Redis(host=config.redis_host, port=config.redis_port, decode_responses=True)
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-def set(short_token,origin_url):
-    return _redis_client.set(short_token,origin_url)
+from shorten import destination, shorten_token, stamp, validate_code
 
-def get(short_token):
-    return _redis_client.get(short_token)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner(
+ id INTEGER PRIMARY KEY CHECK (id=1),
+ password_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+ digest TEXT PRIMARY KEY,
+ expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS links(
+ code TEXT PRIMARY KEY NOT NULL,
+ title TEXT NOT NULL,
+ target TEXT NOT NULL,
+ tag TEXT NOT NULL,
+ paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
+ archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+ expires INTEGER,
+ clicks INTEGER NOT NULL DEFAULT 0,
+ version INTEGER NOT NULL DEFAULT 1,
+ created INTEGER NOT NULL,
+ updated INTEGER NOT NULL,
+ request_id TEXT UNIQUE,
+ request_fingerprint TEXT
+);
+CREATE INDEX IF NOT EXISTS recent ON links(archived, created DESC, code);
+CREATE TABLE IF NOT EXISTS days(
+ code TEXT NOT NULL REFERENCES links(code),
+ day TEXT NOT NULL,
+ clicks INTEGER NOT NULL,
+ PRIMARY KEY(code, day)
+);
+CREATE INDEX IF NOT EXISTS daily ON days(day,code);
+PRAGMA user_version=1;
+"""
+
+
+class Problem(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def now():
+    return int(time.time())
+
+
+def initialize(path: Path):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path.touch(mode=0o600, exist_ok=True)
+    with connect(path) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+            raise RuntimeError("지원하지 않는 데이터베이스 버전입니다.")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(SCHEMA)
+
+
+@contextmanager
+def connect(path):
+    # FastAPI may resume a synchronous dependency on another worker thread.
+    # Every request owns its connection and never shares it with another request.
+    db = sqlite3.connect(path, timeout=8, isolation_level=None, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def transaction(db, write=True):
+    db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def find(db, code):
+    row = db.execute("SELECT * FROM links WHERE code=?", (code,)).fetchone()
+    if row is None:
+        raise Problem(404, "등록된 링크가 없습니다.")
+    return row
+
+
+def state(row, at):
+    if row["archived"]:
+        return "archived"
+    if row["expires"] is not None and row["expires"] <= at:
+        return "expired"
+    return "paused" if row["paused"] else "active"
+
+
+def detail(row, settings, at):
+    return {
+        "code": row["code"],
+        "title": row["title"],
+        "target": row["target"],
+        "tag": row["tag"],
+        "paused": bool(row["paused"]),
+        "archived": bool(row["archived"]),
+        "clicks": row["clicks"],
+        "version": row["version"],
+        "status": state(row, at),
+        "url": settings.base + "/" + row["code"],
+        **{key: stamp(row[key]) for key in ("created", "updated", "expires")},
+    }
+
+
+def create(db, settings, values, at, *, code="", request_id=None, fingerprint=None):
+    if request_id:
+        existing = db.execute("SELECT * FROM links WHERE request_id=?", (request_id,)).fetchone()
+        if existing:
+            if existing["request_fingerprint"] != fingerprint:
+                raise Problem(409, "같은 요청 번호에 다른 내용이 담겼습니다.")
+            return existing, False
+    target = destination(values["target"], settings)
+    for _ in range(10):
+        candidate = validate_code(code) if code else shorten_token()
+        if db.execute("SELECT 1 FROM links WHERE code=?", (candidate,)).fetchone():
+            if code:
+                raise Problem(409, "사용 중이거나 보관된 별칭입니다. 다른 이름을 선택하세요.")
+            continue
+        db.execute(
+            """INSERT INTO links(code,title,target,tag,expires,created,updated,request_id,request_fingerprint)
+                      VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                candidate,
+                values.get("title", ""),
+                target,
+                values.get("tag", ""),
+                values.get("expires"),
+                at,
+                at,
+                request_id,
+                fingerprint,
+            ),
+        )
+        return find(db, candidate), True
+    raise Problem(503, "현재 별칭을 생성할 수 없습니다. 잠시 후 다시 시도하세요.")
+
+
+def change(db, settings, code, version, patch, at):
+    row = find(db, code)
+    if row["version"] != version:
+        raise Problem(409, "다른 화면에서 먼저 수정했습니다. 목록을 새로고침해 주세요.")
+    if row["archived"] and patch != {"archived": False}:
+        raise Problem(409, "먼저 보관함에서 복원하세요.")
+    values = {**dict(row), **patch}
+    if "target" in patch:
+        values["target"] = destination(values["target"], settings)
+    # Restoring takes an explicit second action to resume traffic.
+    if patch.get("archived") is True or row["archived"]:
+        values["paused"] = True
+    db.execute(
+        """UPDATE links SET title=?,target=?,tag=?,paused=?,expires=?,archived=?,updated=?,version=version+1
+        WHERE code=?""",
+        (
+            values["title"],
+            values["target"],
+            values["tag"],
+            values["paused"],
+            values["expires"],
+            values["archived"],
+            at,
+            code,
+        ),
+    )
+    return find(db, code)
+
+
+def follow(db, settings, code, *, count):
+    with transaction(db, write=count):
+        at = now()
+        row = find(db, code)
+        if state(row, at) != "active":
+            raise Problem(410, "이 링크는 현재 사용할 수 없습니다.")
+        try:
+            target = destination(row["target"], settings)
+        except ValueError:
+            raise Problem(410, "이 링크는 현재 사용할 수 없습니다.") from None
+        if count:
+            key = datetime.fromtimestamp(at, UTC).date().isoformat()
+            db.execute("UPDATE links SET clicks=clicks+1 WHERE code=?", (code,))
+            db.execute(
+                """INSERT INTO days(code,day,clicks) VALUES(?,?,1)
+              ON CONFLICT(code,day) DO UPDATE SET clicks=clicks+1""",
+                (code, key),
+            )
+        return target
+
+
+def series(db, at, days=7, code=None):
+    end = datetime.fromtimestamp(at, UTC).date()
+    start = end - timedelta(days=days - 1)
+    params = [start.isoformat(), end.isoformat()]
+    clause = "day BETWEEN ? AND ?"
+    if code:
+        params.append(code)
+        clause += " AND code=?"
+    totals = dict(
+        db.execute("SELECT day,SUM(clicks) FROM days WHERE " + clause + " GROUP BY day", params)
+    )
+    labels = [(start + timedelta(days=i)).isoformat() for i in range(days)]
+    return [{"date": d, "clicks": totals.get(d, 0)} for d in labels]
+
+
+def catalog(db, settings, q, category, tag, order, limit, offset):
+    at = now()
+    filters = {
+        "all": "archived=0",
+        "archived": "archived=1",
+        "active": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at)",
+        "paused": "archived=0 AND paused=1 AND (expires IS NULL OR expires>:at)",
+        "expired": "archived=0 AND expires IS NOT NULL AND expires<=:at",
+    }
+    sorting = {
+        "recent": "created DESC, rowid DESC",
+        "popular": "clicks DESC,created DESC,rowid DESC",
+        "expires": "expires IS NULL,expires,code",
+    }
+    params = {"at": at, "q": q.strip().lower(), "tag": tag, "limit": limit, "offset": offset}
+    clause = (
+        filters[category]
+        + """ AND (:tag='' OR tag=:tag)
+       AND (:q='' OR instr(lower(title||' '||code||' '||target||' '||tag),:q)>0)"""
+    )
+    with transaction(db, write=False):
+        counts = {
+            k: db.execute("SELECT COUNT(*) FROM links WHERE " + condition, params).fetchone()[0]
+            for k, condition in filters.items()
+        }
+        count = db.execute("SELECT COUNT(*) FROM links WHERE " + clause, params).fetchone()[0]
+        records = db.execute(
+            "SELECT * FROM links WHERE "
+            + clause
+            + " ORDER BY "
+            + sorting[order]
+            + " LIMIT :limit OFFSET :offset",
+            params,
+        )
+        items = [detail(row, settings, at) for row in records]
+        tags = [r[0] for r in db.execute("SELECT DISTINCT tag FROM links WHERE tag<>'' ORDER BY tag")]
+        return {
+            "items": items,
+            "count": count,
+            "counts": counts,
+            "tags": tags,
+            "days": series(db, at),
+            "total_clicks": db.execute("SELECT COALESCE(SUM(clicks),0) FROM links").fetchone()[0],
+        }
