@@ -1,12 +1,13 @@
 """Local maintenance commands. These do not contact destination sites or a Redis server."""
 
 import argparse
-import json
+import sqlite3
 from getpass import getpass
 from pathlib import Path
 
 import auth
 import data
+import legacy
 from config import Settings
 
 
@@ -36,32 +37,9 @@ def backup(db, destination):
         raise
 
 
-def unique(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError("중복 별칭을 확인하세요.")
-        result[key] = value
-    return result
-
-
 def migrate(db, settings, source, apply):
-    if source.stat().st_size > 10 * 1024 * 1024:
-        raise ValueError("10MB 이하의 JSON을 준비하세요.")
-    pairs = json.loads(source.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    if not isinstance(pairs, dict) or not pairs:
-        raise ValueError("별칭과 주소가 들어 있는 JSON 객체를 준비하세요.")
-    with data.transaction(db):
-        for i, (alias, url) in enumerate(pairs.items(), start=1):
-            if not isinstance(url, str):
-                raise ValueError(f"{i}번째 주소 형식을 확인하세요.")
-            try:
-                data.create(db, settings, {"target": url, "tag": "이전"}, data.now(), code=alias or " ")
-            except (data.Problem, ValueError) as exc:
-                raise ValueError(f"{i}번째 링크를 확인하세요. {exc}") from None
-        if not apply:
-            db.rollback()
-    return len(pairs)
+    """Retain the original strict import API, including the integer count."""
+    return legacy.transfer(db, settings, source, apply=apply).total
 
 
 def main():
@@ -74,7 +52,13 @@ def main():
         "import-legacy", help="기존 별칭과 주소를 JSON으로 옮깁니다. 기본은 검사만 합니다."
     )
     previous.add_argument("file", type=Path)
-    previous.add_argument("--apply", action="store_true")
+    action = previous.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true")
+    action.add_argument("--verify", action="store_true", help="모든 이전 별칭과 목적지를 대조합니다.")
+    previous.add_argument(
+        "--skip-identical", action="store_true", help="같은 활성 링크는 그대로 둡니다."
+    )
+    previous.add_argument("--expect-sha256", help="검사 때 표시된 파일 지문과 비교합니다.")
     args = parser.parse_args()
     settings = Settings.load()
     if args.cmd != "setup" and not settings.db.is_file():
@@ -87,11 +71,22 @@ def main():
             backup(db, args.file)
             print("세션을 제외한 백업과 검사를 마쳤습니다.")
         elif args.cmd == "import-legacy":
-            n = migrate(db, settings, args.file, args.apply)
-            print(
-                f"링크 {n}건을 "
-                + ("저장했습니다." if args.apply else "검사했습니다. 변경 사항이 없습니다.")
+            report = legacy.transfer(
+                db,
+                settings,
+                args.file,
+                apply=args.apply,
+                skip_identical=args.skip_identical,
+                verify=args.verify,
+                expected=args.expect_sha256,
             )
+            state = (
+                "검증 완료" if args.verify else "저장 완료" if args.apply else "검사 완료 · 변경 없음"
+            )
+            print(
+                f"{state} · 전체 {report.total}건 · 신규 {report.added}건 · 기존 일치 {report.identical}건"
+            )
+            print("SHA-256", report.digest)
         else:
             prior = auth.owner(db)
             if prior and args.cmd == "setup":
@@ -106,5 +101,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except sqlite3.Error:
+        raise SystemExit("데이터베이스 작업에 실패했습니다. 무결성과 권한을 확인하세요.") from None
     except (OSError, ValueError, data.Problem) as exc:
         raise SystemExit(str(exc)) from None

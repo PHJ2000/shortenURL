@@ -61,22 +61,47 @@ python admin.py backup private/liinc-copy.sqlite3
 
 ### 이전 단축 주소 가져오기
 
-기존 Redis에서 관리하던 **별칭과 주소만** UTF-8 JSON 객체로 준비하세요. 원래 대소문자를 유지합니다. 다른 서비스 데이터나 비밀키를 섞지 마세요.
+기존 도메인과 별칭의 대소문자를 유지해야 배포한 링크가 계속 열립니다. 새 서비스는 이전 링크도 현재 도메인 허용 정책에 따라 검사합니다. 정책과 맞지 않는 항목은 이전 전에 정리하세요. 서비스 전환 작업은 아래와 같이 진행합니다.
+
+1. 이전 서비스의 생성을 멈추고 단축 주소 전용 Redis DB를 별도로 복원합니다. 기존 서비스에는 생성한 6자리 별칭과 목적지만 저장되었습니다. 기존과 신규 DB 모두 사본을 남기세요.
+2. 아래 방법 중 하나로 이전용 JSON을 만듭니다. 파일에는 평문 목적지가 있으니 개인 폴더에 보관하고 Git에 올리지 마세요.
+3. 신규 DB에서 전체 검사를 실행한 뒤 출력된 파일 지문과 건수를 확인합니다. 실제 반영 전에는 현재 SQLite도 `admin.py backup`으로 보관하세요.
+4. 반영 후 `--verify`로 전체 별칭·목적지·활성 상태를 재확인하고 대표 주소의 `HEAD` 응답과 `Location`을 점검합니다. 목적지 서버에 요청할 필요가 없습니다. 서비스 전환 전까지 기존 서버와 사본을 보존하세요.
+
+**Redis 사본에서 내보내기**
+
+로컬에 복원한 전용 사본에서만 사용하세요. 별도 도구이므로 웹 서비스 컨테이너에는 포함되지 않습니다. 예시는 127.0.0.1의 포트 6380, DB 0을 읽습니다. 암호가 있는 경우 작업 셸에서 `LIINC_REDIS_PASSWORD`를 설정하고 작업 뒤 해제하세요.
+
+```bash
+python -m pip install -r requirements.txt -r requirements-redis.txt
+python export_redis.py private/links.json --port 6380 --db 0
+```
+
+원본의 항목 수와 두 번 읽은 결과를 비교합니다. 읽는 동안 쓰기가 있으면 일관성을 보장할 수 없습니다. 다른 형식의 키, 만료 설정, 문자열이 아닌 값, 정책에 맞지 않는 주소, 기존 출력 파일이 있으면 중단합니다. Redis에 쓰거나 URL을 방문하지 않습니다. 다른 자료와 섞인 DB라면 서비스의 별칭과 주소만 직접 골라 아래 JSON 형식으로 준비하세요.
+
+**이미 내보낸 파일 사용**
+
+UTF-8 JSON 객체 한 개가 필요합니다. 최대 10MiB이며 별칭이 중복되면 전체를 거부합니다. 링크 생성 규칙과 같은 3~48자 별칭을 받습니다.
 
 ```json
 {"a_B9-B": "https://example.org/docs?edition=1&lang=ko#start"}
 ```
 
+**검사·저장·검증**
+
 ```bash
 python admin.py import-legacy private/links.json
-python admin.py import-legacy private/links.json --apply
+python admin.py backup private/before-import.sqlite3
+# 검사에서 확인한 64자리 SHA-256 값을 사용합니다.
+python admin.py import-legacy private/links.json --apply --expect-sha256 "$CHECKED_SHA256"
+python admin.py import-legacy private/links.json --verify --expect-sha256 "$CHECKED_SHA256"
 ```
 
-첫 명령은 검사만 합니다. 중복·잘못된 별칭 또는 주소가 있으면 전체를 취소합니다. 두 번째 명령만 저장합니다. 새 서비스가 기존 도메인을 그대로 받아야 이미 배포한 주소도 계속 작동합니다.
+`--apply`가 없는 검사는 링크를 저장하지 않습니다. 반영은 하나의 트랜잭션으로 처리합니다. 충돌 시 최대 10개 문제의 순번을 보고합니다. 대상 주소는 출력하지 않습니다. 같은 파일로 중단된 이전을 재개할 때는 먼저 `--skip-identical`로 검사하고 그 옵션을 유지해 반영하세요. 목적지가 같고 활성 상태이며 만료 설정이 없는 기존 링크만 건너뜁니다. 클릭 수·태그·제목은 유지됩니다. 목적지가 다르거나 중지·보관·만료 설정된 별칭은 덮어쓰거나 다시 활성화하지 않습니다.
 
 ## 개발용 API와 테스트
 
-운영자 로그인 `POST /api/account/login`에 JSON으로 `password`를 보냅니다. 기본은 HttpOnly 쿠키, `X-Client: api`를 추가하면 12시간 유효한 Bearer 토큰도 응답합니다. 변경에는 JSON을 사용합니다. 입력 주소가 웹서버 로그와 URL에 노출되지 않도록 기존 GET 생성 방식은 종료했습니다.
+운영자 로그인 `POST /api/account/login`에 JSON으로 `password`를 보냅니다. 기본은 HttpOnly 쿠키, `X-Client: api`를 추가하면 12시간 유효한 Bearer 토큰도 응답합니다. 변경에는 JSON을 사용합니다. 입력 주소가 웹서버 로그와 URL에 노출되지 않도록 기존 GET 생성 방식은 종료했습니다. `GET /url/short`는 405와 `Allow: POST`를 반환합니다. 기존 클라이언트는 로그인 뒤 `POST /url/short`로 `url` 필드를 JSON 본문에 보내면 `message`와 `url`을 그대로 받을 수 있습니다. 방문자의 `GET /{별칭}`과 `HEAD /{별칭}`에는 로그인이 필요 없습니다.
 
 | 요청 | 용도 |
 | --- | --- |

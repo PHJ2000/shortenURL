@@ -252,6 +252,13 @@ def create_app(settings=None):
     ):
         return data.catalog(db, config, q, status, tag, order, limit, offset)
 
+    @service.get("/url/short")
+    def legacy_creation():
+        # Never echo the query or create records from a link preview / GET.
+        response = failure(405, "로그인 후 POST /url/short에 JSON으로 url을 보내세요.")
+        response.headers["Allow"] = "POST"
+        return response
+
     @service.post("/url/short", status_code=201)
     @service.post("/api/links", status_code=201)
     def create(
