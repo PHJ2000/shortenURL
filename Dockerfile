@@ -6,7 +6,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt \
  && groupadd -g 10001 liinc \
  && useradd --no-log-init -M -u 10001 -g liinc liinc \
  && install -d -m 0700 -o liinc -g liinc /srv/runtime
-COPY admin.py auth.py config.py data.py legacy.py main.py randstr.py shorten.py ./
+COPY admin.py auth.py config.py data.py legacy.py main.py management.py randstr.py shorten.py web_policy.py ./
 COPY public ./public
 USER 10001:10001
 EXPOSE 8000

@@ -1,0 +1,195 @@
+"""Owner account, link management, and legacy creation endpoints."""
+
+import io
+import sqlite3
+from typing import Annotated, Literal
+
+import segno
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import (
+    AliasChoices,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    model_validator,
+)
+
+import auth
+import data
+import shorten
+from config import Settings
+from data import Problem
+from web_policy import DB, db_session, failure
+
+
+class Password(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: SecretStr = Field(max_length=128)
+
+
+class Rotate(Password):
+    current: SecretStr = Field(max_length=128)
+
+
+class Form(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class NewLink(Form):
+    target: str = Field(min_length=1, max_length=4096, validation_alias=AliasChoices("target", "url"))
+    title: str = Field("", max_length=100)
+    tag: str = Field("", max_length=32)
+    code: str = Field("", max_length=48)
+    expires: AwareDatetime | None = None
+
+
+class Update(Form):
+    version: int = Field(ge=1, strict=True)
+    title: str | None = Field(None, max_length=100)
+    target: str | None = Field(None, min_length=1, max_length=4096)
+    tag: str | None = Field(None, max_length=32)
+    expires: AwareDatetime | None = None
+    paused: bool | None = Field(None, strict=True)
+    archived: bool | None = Field(None, strict=True)
+
+    @model_validator(mode="after")
+    def valid(self):
+        changed = self.model_fields_set - {"version"}
+        if not changed or any(getattr(self, k) is None for k in changed - {"expires"}):
+            raise ValueError("수정할 값을 확인하세요.")
+        if "archived" in changed and len(changed) > 1:
+            raise ValueError("보관은 별도로 처리하세요.")
+        return self
+
+
+def manager(request: Request, db=Depends(db_session)):
+    if not auth.signed_in(db, request):
+        raise Problem(401, "로그인이 필요합니다.")
+    return db
+
+
+Admin = Annotated[sqlite3.Connection, Depends(manager)]
+
+
+def management_router(config: Settings):
+    router = APIRouter()
+
+    @router.get("/api/account")
+    def account(db: DB, request: Request):
+        ready = bool(auth.owner(db))
+        signed_in = auth.signed_in(db, request)
+        return {
+            "signed_in": signed_in,
+            "initialized": ready,
+            "setup": bool(not ready and auth.can_setup(request)),
+            "base": config.base,
+            "local": config.local,
+            "domains": config.allowed if signed_in else [],
+        }
+
+    @router.post("/api/account/setup", status_code=201)
+    def setup(db: DB, request: Request, response: Response, payload: Password):
+        if not auth.can_setup(request):
+            raise Problem(403, "서버에서 계정을 먼저 설정하세요.")
+        encoded = auth.encode(payload.password.get_secret_value())
+        auth.change(db, encoded)
+        return auth.start(db, encoded, request, response)
+
+    @router.post("/api/account/login")
+    def login(db: DB, request: Request, response: Response, payload: Password):
+        encoded = auth.owner(db)
+        if not auth.matches(encoded, payload.password.get_secret_value()):
+            raise Problem(401, "비밀번호를 확인하세요.")
+        return auth.start(db, encoded, request, response)
+
+    @router.post("/api/account/logout")
+    def logout(db: Admin, request: Request, response: Response):
+        db.execute("DELETE FROM sessions WHERE digest=?", (auth.session(request),))
+        response.delete_cookie(auth.COOKIE)
+        return {"ok": True}
+
+    @router.post("/api/account/password")
+    def password(db: Admin, request: Request, response: Response, payload: Rotate):
+        prior = auth.owner(db)
+        if not auth.matches(prior, payload.current.get_secret_value()):
+            raise Problem(400, "현재 비밀번호를 확인하세요.")
+        encoded = auth.encode(payload.password.get_secret_value())
+        auth.change(db, encoded, prior)
+        return auth.start(db, encoded, request, response)
+
+    @router.get("/api/links")
+    def links(
+        db: Admin,
+        q: str = Query("", max_length=140),
+        status: Literal["all", "active", "expired", "paused", "archived"] = "all",
+        tag: str = Query("", max_length=32),
+        order: Literal["recent", "popular", "expires"] = "recent",
+        limit: int = Query(20, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ):
+        return data.catalog(db, config, q, status, tag, order, limit, offset)
+
+    @router.get("/url/short")
+    def legacy_creation():
+        # Never echo the query or create records from a link preview / GET.
+        response = failure(405, "로그인 후 POST /url/short에 JSON으로 url을 보내세요.")
+        response.headers["Allow"] = "POST"
+        return response
+
+    @router.post("/url/short", status_code=201)
+    @router.post("/api/links", status_code=201)
+    def create(
+        payload: NewLink,
+        db: Admin,
+        response: Response,
+        request_id: Annotated[
+            str | None, Header(alias="Idempotency-Key", pattern=r"^[A-Za-z0-9_-]{16,100}$")
+        ] = None,
+    ):
+        with data.transaction(db):
+            at = data.now()
+            values = payload.model_dump()
+            signature = shorten.fingerprint(payload.model_dump(mode="json"))
+            values["expires"] = shorten.deadline(payload.expires, at)
+            row, created = data.create(
+                db, config, values, at, code=payload.code, request_id=request_id, fingerprint=signature
+            )
+        if not created:
+            response.status_code = 200
+        return {**data.detail(row, config, at), "message": "success"}
+
+    @router.get("/api/links/{code}")
+    def detail(code: str, db: Admin):
+        with data.transaction(db, write=False):
+            at = data.now()
+            return {
+                **data.detail(data.find(db, code), config, at),
+                "days": data.series(db, at, 30, code),
+            }
+
+    @router.patch("/api/links/{code}")
+    def update(code: str, payload: Update, db: Admin):
+        patch = payload.model_dump(exclude_unset=True, exclude={"version"})
+        with data.transaction(db):
+            at = data.now()
+            if "expires" in patch:
+                patch["expires"] = shorten.deadline(payload.expires, at)
+            row = data.change(db, config, code, payload.version, patch, at)
+        return data.detail(row, config, at)
+
+    @router.get("/api/links/{code}/qr.svg")
+    def qr(code: str, db: Admin):
+        row = data.find(db, code)
+        out = io.BytesIO()
+        segno.make_qr(config.base + "/" + row["code"], error="m").save(
+            out, kind="svg", scale=8, border=4, light="white", dark="black", xmldecl=False
+        )
+        return Response(
+            out.getvalue(),
+            media_type="image/svg+xml",
+            headers={"Content-Disposition": f'inline; filename="liinc-{row["code"]}.svg"'},
+        )
+
+    return router

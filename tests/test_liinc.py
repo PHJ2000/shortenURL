@@ -246,3 +246,34 @@ def test_backup_and_legacy_aliases(client, tmp_path, settings):
         assert restored.post("/api/account/login", json={"password": KEY}).status_code == 200
         assert restored.get("/api/links").json()["total_clicks"] == 1
         assert restored.get("/a_B9-B").status_code == 302
+
+
+def test_management_and_redirects_share_only_their_own_app(tmp_path):
+    first = Settings(base="http://localhost:8111", db=tmp_path / "first.db")
+    second = Settings(base="http://localhost:8222", db=tmp_path / "second.db")
+    with browser(first) as a, browser(second) as b:
+        for client, cfg, target in [
+            (a, first, "https://example.org/first"),
+            (b, second, "https://example.org/second"),
+        ]:
+            assert client.post("/api/account/setup", json={"password": KEY}).status_code == 201
+            created = client.post("/api/links", json={"target": target, "code": "Season"})
+            assert created.status_code == 201
+            assert created.json()["url"] == cfg.base + "/Season"
+            assert client.get("/api/account").json()["base"] == cfg.base
+        assert a.get("/Season").headers["location"] == "https://example.org/first"
+        assert b.head("/Season").headers["location"] == "https://example.org/second"
+        assert a.get("/api/links/Season").json()["clicks"] == 1
+        assert b.get("/api/links/Season").json()["clicks"] == 0
+
+
+def test_desk_assets_and_health_take_precedence_over_public_codes(client):
+    assert client.get("/health").json() == {"status": "ok"}
+    for name in ("main.js", "common.js", "link-dialogs.js"):
+        script = client.get("/assets/js/" + name)
+        assert script.status_code == 200
+        assert "javascript" in script.headers["content-type"]
+    old = client.get("/url/short")
+    assert old.status_code == 405
+    assert old.headers["allow"] == "POST"
+    assert client.get("/api/links").json()["count"] == 0

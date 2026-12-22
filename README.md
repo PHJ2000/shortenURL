@@ -101,6 +101,8 @@ python admin.py import-legacy private/links.json --verify --expect-sha256 "$CHEC
 
 ## 개발용 API와 테스트
 
+`main.py`가 앱을 만들고 공개 미리보기와 이동 요청을 처리합니다. `management.py`의 관리 API와 정적 파일 경로를 먼저 등록해 단축 코드와 구분합니다. `web_policy.py`에서 요청별 데이터베이스 연결과 응답 처리를 관리합니다. `public/js/main.js`는 링크 목록을, `link-dialogs.js`는 상세 정보와 생성·수정·공유 창을 담당합니다.
+
 운영자 로그인 `POST /api/account/login`에 JSON으로 `password`를 보냅니다. 기본은 HttpOnly 쿠키, `X-Client: api`를 추가하면 12시간 유효한 Bearer 토큰도 응답합니다. 변경에는 JSON을 사용합니다. 입력 주소가 웹서버 로그와 URL에 노출되지 않도록 기존 GET 생성 방식은 종료했습니다. `GET /url/short`는 405와 `Allow: POST`를 반환합니다. 기존 클라이언트는 로그인 뒤 `POST /url/short`로 `url` 필드를 JSON 본문에 보내면 `message`와 `url`을 그대로 받을 수 있습니다. 방문자의 `GET /{별칭}`과 `HEAD /{별칭}`에는 로그인이 필요 없습니다.
 
 | 요청 | 용도 |
