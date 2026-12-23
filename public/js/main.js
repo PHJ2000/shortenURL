@@ -26,6 +26,7 @@ import {
 } from "./common.js";
 
 import { linkDialogs, linkTitle } from "./link-dialogs.js";
+import { showTraffic } from "./traffic.js";
 import { printDesk } from "./qr-sheet.js";
 
 let account, items, dialogs, activeLoad, searchTimer, statusTimer;
@@ -379,7 +380,8 @@ function workspace() {
   const pager = el("div", "pager");
   pager.id = "pager";
   pager.hidden = true;
-  const board = el("section", "sheet board", widgets, split(filters, results), list, pager);
+  const traffic = button("이동 비교", () => showTraffic(query), "minimal", "chart");
+  const board = el("section", "sheet board", widgets, split(filters, row(results, traffic)), list, pager);
   board.id = "board";
   board.setAttribute("aria-label", "링크 목록");
   root.replaceChildren(

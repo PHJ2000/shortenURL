@@ -173,6 +173,13 @@ export async function copy(url) {
     field.select();
   }
 }
+export function dailyTable(days) {
+  const daily = el("details", "daily", el("summary", "", "일자별 이동 수 · UTC"));
+  for (const d of [...days].reverse())
+    daily.append(split(el("span", "", d.date), el("b", "", count(d.clicks) + "회")));
+  return daily;
+}
+
 export function spark(days) {
   const top = Math.max(...days.map((d) => d.clicks), 1);
   const chart = el("div", "spark");

@@ -37,6 +37,15 @@ class Form(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+LinkStatus = Literal["all", "active", "scheduled", "expired", "paused", "archived"]
+
+
+class Traffic(Form):
+    q: str = Field("", max_length=140)
+    status: LinkStatus = "all"
+    tag: str = Field("", max_length=32)
+
+
 class PrintLink(Form):
     code: str = Field(min_length=3, max_length=48, pattern=r"^[A-Za-z0-9_-]+$")
     version: int = Field(ge=1, strict=True)
@@ -139,13 +148,17 @@ def management_router(config: Settings):
     def links(
         db: Admin,
         q: str = Query("", max_length=140),
-        status: Literal["all", "active", "scheduled", "expired", "paused", "archived"] = "all",
+        status: LinkStatus = "all",
         tag: str = Query("", max_length=32),
         order: Literal["recent", "popular", "expires", "starts"] = "recent",
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
     ):
         return data.catalog(db, config, q, status, tag, order, limit, offset)
+
+    @router.post("/api/traffic")
+    def traffic(selection: Traffic, db: Admin):
+        return data.traffic(db, selection.q, selection.status, selection.tag)
 
     @router.get("/url/short")
     def legacy_creation():

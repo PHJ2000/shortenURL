@@ -239,14 +239,18 @@ def follow(db, settings, code, *, count):
         return target
 
 
-def series(db, at, days=7, code=None):
+def series(db, at, days=7, code=None, *, selection=None):
     end = datetime.fromtimestamp(at, UTC).date()
     start = end - timedelta(days=days - 1)
-    params = [start.isoformat(), end.isoformat()]
-    clause = "day BETWEEN ? AND ?"
+    params = {"first": start.isoformat(), "last": end.isoformat()}
+    clause = "day BETWEEN :first AND :last"
     if code:
-        params.append(code)
-        clause += " AND code=?"
+        params["code"] = code
+        clause += " AND code=:code"
+    if selection is not None:
+        where, fields = selection
+        params.update(fields)
+        clause += " AND code IN (SELECT code FROM links WHERE " + where + ")"
     totals = dict(
         db.execute("SELECT day,SUM(clicks) FROM days WHERE " + clause + " GROUP BY day", params)
     )
@@ -254,32 +258,54 @@ def series(db, at, days=7, code=None):
     return [{"date": d, "clicks": totals.get(d, 0)} for d in labels]
 
 
+FILTERS = {
+    "all": "archived=0",
+    "archived": "archived=1",
+    "active": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND (starts IS NULL OR starts<=:at)",
+    "scheduled": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND starts>:at",
+    "paused": "archived=0 AND paused=1 AND (expires IS NULL OR expires>:at)",
+    "expired": "archived=0 AND expires IS NOT NULL AND expires<=:at",
+}
+
+
+def selection_clause(category):
+    return (
+        FILTERS[category]
+        + """ AND (:tag='' OR tag=:tag)
+       AND (:q='' OR instr(lower(title||' '||code||' '||target||' '||tag),:q)>0)"""
+    )
+
+
+def selection_fields(q, tag):
+    return {"at": now(), "q": q.strip().lower(), "tag": tag}
+
+
+def traffic(db, q, category, tag):
+    # Compare the same set of links across both windows. Historical tag/state
+    # values are not stored, and no link identifiers leave this endpoint.
+    where = selection_clause(category)
+    fields = selection_fields(q, tag)
+    with transaction(db, write=False):
+        count = db.execute("SELECT COUNT(*) FROM links WHERE " + where, fields).fetchone()[0]
+        days = series(db, fields["at"], 180, selection=(where, fields))
+        return {"count": count, "days": days}
+
+
 def catalog(db, settings, q, category, tag, order, limit, offset):
-    at = now()
-    filters = {
-        "all": "archived=0",
-        "archived": "archived=1",
-        "active": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND (starts IS NULL OR starts<=:at)",
-        "scheduled": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND starts>:at",
-        "paused": "archived=0 AND paused=1 AND (expires IS NULL OR expires>:at)",
-        "expired": "archived=0 AND expires IS NOT NULL AND expires<=:at",
-    }
+    params = selection_fields(q, tag)
+    at = params["at"]
     sorting = {
         "recent": "created DESC, rowid DESC",
         "popular": "clicks DESC,created DESC,rowid DESC",
         "expires": "expires IS NULL,expires,code",
         "starts": "starts IS NULL OR starts<=:at,starts,code",
     }
-    params = {"at": at, "q": q.strip().lower(), "tag": tag, "limit": limit, "offset": offset}
-    clause = (
-        filters[category]
-        + """ AND (:tag='' OR tag=:tag)
-       AND (:q='' OR instr(lower(title||' '||code||' '||target||' '||tag),:q)>0)"""
-    )
+    params.update(limit=limit, offset=offset)
+    clause = selection_clause(category)
     with transaction(db, write=False):
         counts = {
             k: db.execute("SELECT COUNT(*) FROM links WHERE " + condition, params).fetchone()[0]
-            for k, condition in filters.items()
+            for k, condition in FILTERS.items()
         }
         count = db.execute("SELECT COUNT(*) FROM links WHERE " + clause, params).fetchone()[0]
         records = db.execute(

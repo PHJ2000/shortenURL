@@ -1162,3 +1162,42 @@ dialog > .split {
     break-inside: avoid;
   }
 }
+.traffic > .split {
+  flex-wrap: wrap;
+}
+.traffic select {
+  width: auto;
+}
+.traffic-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 10px;
+}
+.traffic-period {
+  background: #f3f5f8;
+  border-radius: 13px;
+  padding: 14px;
+}
+.traffic-period:first-child {
+  background: #e7f5f0;
+  color: #143f35;
+}
+.traffic-period h3 {
+  font-size: .95rem;
+}
+.traffic-period strong {
+  display: block;
+  margin: 5px 0;
+  font-size: 1.55rem;
+  font-variant-numeric: tabular-nums;
+}
+.traffic .spark {
+  gap: 1px;
+}
+.traffic .daily {
+  max-height: 225px;
+  overflow-y: auto;
+}
+.traffic .hint {
+  overflow-wrap: anywhere;
+}

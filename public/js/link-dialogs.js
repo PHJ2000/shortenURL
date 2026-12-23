@@ -18,6 +18,7 @@ import {
   fullDate,
   badge,
   spark,
+  dailyTable,
 } from "./common.js";
 
 const codeUrl = (code) => "links/" + encodeURIComponent(code);
@@ -231,9 +232,6 @@ export function linkDialogs({ account, tags, reset, load }) {
   async function details(item) {
     const b = await api(codeUrl(item.code));
     const last30 = b.days.reduce((a, d) => a + d.clicks, 0);
-    const daily = el("details", "daily", el("summary", "", "일자별 이동 수 · UTC"));
-    for (const d of [...b.days].reverse())
-      daily.append(split(el("span", "", d.date), el("b", "", count(d.clicks) + "회")));
     const controls = row();
     if (b.archived)
       controls.append(button("복원", () => confirmChange(b, "restore"), "primary", "restore"));
@@ -279,7 +277,7 @@ export function linkDialogs({ account, tags, reset, load }) {
             el("small", "hint", "누적 " + count(b.clicks) + "회"),
           ),
           spark(b.days),
-          daily,
+          dailyTable(b.days),
         ),
         controls,
       ),

@@ -441,3 +441,50 @@ def test_sheet_rejects_modified_paused_archived_and_overfull_requests(client, se
         assert result.status_code == 200
         assert export([{**first, "version": n}]).status_code == 409
         assert export([{**first, "version": n + 1}]).status_code == (200 if n == 1 else 409)
+
+
+def test_traffic_is_admin_only_and_checks_filter_shape(client, settings):
+    with browser(settings) as guest:
+        assert guest.post("/api/traffic", json={}).status_code == 401
+    for invalid in ({"status": "hidden"}, {"limit": 1}, {"q": "가" * 141}, {"tag": "A" * 33}):
+        assert client.post("/api/traffic", json=invalid).status_code == 422
+
+
+def test_traffic_matches_selection_without_pagination_or_destinations(client):
+    for i in range(16):
+        code = f"Item-{i}"
+        values = dict(FORM, code=code, tag="다른" if i == 0 else "시즌")
+        assert client.post("/api/links", json=values).status_code == 201
+        assert client.get("/" + code).status_code == 302
+    for i, state in ((1, "paused"), (2, "archived")):
+        assert client.patch(f"/api/links/Item-{i}", json={state: True, "version": 1}).status_code == 200
+    for status, n in (("all", 14), ("paused", 1), ("active", 13), ("archived", 1), ("expired", 0)):
+        selection = {"status": status, "tag": "시즌", "q": "ITEM-"}
+        reply = client.post("/api/traffic", json=selection)
+        assert reply.status_code == 200
+        daily = reply.json()
+        page = client.get("/api/links", params=dict(selection, limit=2)).json()
+        assert daily["count"] == page["count"] == n
+        assert sum(row["clicks"] for row in daily["days"]) == n
+        assert set(daily) == {"days", "count"}
+        assert all(set(row) == {"date", "clicks"} for row in daily["days"])
+        assert all(token not in reply.text for token in ["시즌", "Item-", "example.org"])
+    assert client.patch("/api/links/Item-0", json={"version": 1, "tag": "시즌"}).status_code == 200
+    changed = client.post("/api/traffic", json={"tag": "시즌", "status": "active"}).json()
+    assert sum(row["clicks"] for row in changed["days"]) == 14
+
+
+def test_traffic_includes_utc_today_and_exactly_179_prior_days(client, settings, monkeypatch):
+    assert client.post("/api/links", json=FORM).status_code == 201
+    end = datetime(2024, 3, 1, tzinfo=UTC)
+    monkeypatch.setattr(data, "now", lambda: int(end.timestamp()))
+    with data.connect(settings.db) as db:
+        for offset in (-180, -179, -1, 0, 1):
+            day = (end + timedelta(days=offset)).date().isoformat()
+            db.execute("INSERT INTO days(code,day,clicks) VALUES(?,?,?)", (FORM["code"], day, 1))
+    result = client.post("/api/traffic", json={}).json()["days"]
+    assert len(result) == 180
+    assert result[-2] == {"date": "2024-02-29", "clicks": 1}
+    assert result[-1] == {"date": "2024-03-01", "clicks": 1}
+    assert result[0]["clicks"] == 1
+    assert sum(row["clicks"] for row in result) == 3
