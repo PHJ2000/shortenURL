@@ -76,9 +76,7 @@ def transfer(db, settings, source, *, apply=False, skip_identical=False, verify=
     pending = []
     with data.transaction(db, write=apply):
         for i, code, target in ready:
-            row = db.execute(
-                "SELECT target, expires, paused, archived FROM links WHERE code=?", (code,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM links WHERE code=?", (code,)).fetchone()
             if not row:
                 if verify:
                     flag(i, "등록된 별칭이 없습니다.")
@@ -86,6 +84,8 @@ def transfer(db, settings, source, *, apply=False, skip_identical=False, verify=
                     pending.append((code, target))
             elif row["target"] != target:
                 flag(i, "기존 별칭의 목적지가 다릅니다.")
+            elif "starts" in row.keys() and row["starts"] is not None:
+                flag(i, "공개 시각이 정해진 링크입니다.")
             elif row["archived"] or row["paused"] or row["expires"] is not None:
                 flag(i, "보관·중지·만료 설정을 확인하세요.")
             elif not verify and not skip_identical:

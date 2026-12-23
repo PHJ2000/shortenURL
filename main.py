@@ -1,6 +1,7 @@
 """liinc application wiring, public previews and redirects."""
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta, timezone
 from html import escape
 
 from fastapi import FastAPI, Request
@@ -60,6 +61,16 @@ def create_app(settings=None):
         try:
             target = data.follow(
                 db, config, code[:-1] if preview else code, count=request.method == "GET" and not preview
+            )
+        except data.Scheduled as exc:
+            start = datetime.fromtimestamp(exc.starts, UTC)
+            local = start.astimezone(timezone(timedelta(hours=9)))
+            return landing(
+                "공개 예정인 링크입니다",
+                local.strftime(
+                    "한국 시각 %Y년 %m월 %d일 %H시 %M분 %S초부터 열립니다. 그때 다시 확인해 주세요."
+                ),
+                exc.status,
             )
         except Problem as exc:
             return landing(

@@ -10,7 +10,13 @@ export const dateText = (iso) =>
     : "";
 export const fullDate = (iso) =>
   new Date(iso).toLocaleString("ko-KR", { dateStyle: "long", timeStyle: "short" });
-export const statusNames = { active: "사용 중", paused: "중지", expired: "만료", archived: "보관" };
+export const statusNames = {
+  active: "사용 중",
+  scheduled: "공개 예정",
+  paused: "중지",
+  expired: "만료",
+  archived: "보관",
+};
 const symbols = {
   add: "M12 5v14M5 12h14",
   x: "M6 6l12 12M6 18L18 6",

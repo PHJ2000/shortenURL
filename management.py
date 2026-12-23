@@ -42,6 +42,7 @@ class NewLink(Form):
     title: str = Field("", max_length=100)
     tag: str = Field("", max_length=32)
     code: str = Field("", max_length=48)
+    starts: AwareDatetime | None = None
     expires: AwareDatetime | None = None
 
 
@@ -50,6 +51,7 @@ class Update(Form):
     title: str | None = Field(None, max_length=100)
     target: str | None = Field(None, min_length=1, max_length=4096)
     tag: str | None = Field(None, max_length=32)
+    starts: AwareDatetime | None = None
     expires: AwareDatetime | None = None
     paused: bool | None = Field(None, strict=True)
     archived: bool | None = Field(None, strict=True)
@@ -57,7 +59,7 @@ class Update(Form):
     @model_validator(mode="after")
     def valid(self):
         changed = self.model_fields_set - {"version"}
-        if not changed or any(getattr(self, k) is None for k in changed - {"expires"}):
+        if not changed or any(getattr(self, k) is None for k in changed - {"starts", "expires"}):
             raise ValueError("수정할 값을 확인하세요.")
         if "archived" in changed and len(changed) > 1:
             raise ValueError("보관은 별도로 처리하세요.")
@@ -123,9 +125,9 @@ def management_router(config: Settings):
     def links(
         db: Admin,
         q: str = Query("", max_length=140),
-        status: Literal["all", "active", "expired", "paused", "archived"] = "all",
+        status: Literal["all", "active", "scheduled", "expired", "paused", "archived"] = "all",
         tag: str = Query("", max_length=32),
-        order: Literal["recent", "popular", "expires"] = "recent",
+        order: Literal["recent", "popular", "expires", "starts"] = "recent",
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
     ):
@@ -151,8 +153,9 @@ def management_router(config: Settings):
         with data.transaction(db):
             at = data.now()
             values = payload.model_dump()
-            signature = shorten.fingerprint(payload.model_dump(mode="json"))
-            values["expires"] = shorten.deadline(payload.expires, at)
+            # Unscheduled requests retain their original pre-upgrade retry fingerprint.
+            excluded = {"starts"} if payload.starts is None else set()
+            signature = shorten.fingerprint(payload.model_dump(mode="json", exclude=excluded))
             row, created = data.create(
                 db, config, values, at, code=payload.code, request_id=request_id, fingerprint=signature
             )
@@ -174,8 +177,6 @@ def management_router(config: Settings):
         patch = payload.model_dump(exclude_unset=True, exclude={"version"})
         with data.transaction(db):
             at = data.now()
-            if "expires" in patch:
-                patch["expires"] = shorten.deadline(payload.expires, at)
             row = data.change(db, config, code, payload.version, patch, at)
         return data.detail(row, config, at)
 

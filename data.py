@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from shorten import destination, shorten_token, stamp, validate_code
+from shorten import deadline, destination, shorten_token, stamp, validate_code
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner(
@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS links(
  tag TEXT NOT NULL,
  paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1)),
  archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+ starts INTEGER,
  expires INTEGER,
  clicks INTEGER NOT NULL DEFAULT 0,
  version INTEGER NOT NULL DEFAULT 1,
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS days(
  PRIMARY KEY(code, day)
 );
 CREATE INDEX IF NOT EXISTS daily ON days(day,code);
-PRAGMA user_version=1;
+
 """
 
 
@@ -58,10 +59,14 @@ def initialize(path: Path):
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     path.touch(mode=0o600, exist_ok=True)
     with connect(path) as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2):
             raise RuntimeError("지원하지 않는 데이터베이스 버전입니다.")
         db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(SCHEMA)
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        if not any(row["name"] == "starts" for row in db.execute("PRAGMA table_info(links)")):
+            db.execute("ALTER TABLE links ADD COLUMN starts INTEGER")
+        db.execute("PRAGMA user_version=2")
+        db.commit()
 
 
 @contextmanager
@@ -100,7 +105,9 @@ def state(row, at):
         return "archived"
     if row["expires"] is not None and row["expires"] <= at:
         return "expired"
-    return "paused" if row["paused"] else "active"
+    if row["paused"]:
+        return "paused"
+    return "scheduled" if row["starts"] is not None and at < row["starts"] else "active"
 
 
 def detail(row, settings, at):
@@ -115,8 +122,26 @@ def detail(row, settings, at):
         "version": row["version"],
         "status": state(row, at),
         "url": settings.base + "/" + row["code"],
-        **{key: stamp(row[key]) for key in ("created", "updated", "expires")},
+        **{key: stamp(row[key]) for key in ("created", "updated", "starts", "expires")},
     }
+
+
+def window(values, at, current=None):
+    # Unchanged instants may be in the past. Only newly supplied values must be future.
+    result = {}
+    for name, label in (("starts", "공개"), ("expires", "만료")):
+        result[name] = (
+            deadline(values.get(name), at, label=label)
+            if name in values or current is None
+            else current[name]
+        )
+    if (
+        result["starts"] is not None
+        and result["expires"] is not None
+        and result["starts"] >= result["expires"]
+    ):
+        raise ValueError("만료 시각은 공개 시각보다 뒤여야 합니다.")
+    return result
 
 
 def create(db, settings, values, at, *, code="", request_id=None, fingerprint=None):
@@ -126,6 +151,7 @@ def create(db, settings, values, at, *, code="", request_id=None, fingerprint=No
             if existing["request_fingerprint"] != fingerprint:
                 raise Problem(409, "같은 요청 번호에 다른 내용이 담겼습니다.")
             return existing, False
+    period = window(values, at)
     target = destination(values["target"], settings)
     for _ in range(10):
         candidate = validate_code(code) if code else shorten_token()
@@ -134,14 +160,15 @@ def create(db, settings, values, at, *, code="", request_id=None, fingerprint=No
                 raise Problem(409, "사용 중이거나 보관된 별칭입니다. 다른 이름을 선택하세요.")
             continue
         db.execute(
-            """INSERT INTO links(code,title,target,tag,expires,created,updated,request_id,request_fingerprint)
-                      VALUES(?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO links(code,title,target,tag,starts,expires,created,updated,request_id,request_fingerprint)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (
                 candidate,
                 values.get("title", ""),
                 target,
                 values.get("tag", ""),
-                values.get("expires"),
+                period["starts"],
+                period["expires"],
                 at,
                 at,
                 request_id,
@@ -158,20 +185,21 @@ def change(db, settings, code, version, patch, at):
         raise Problem(409, "다른 화면에서 먼저 수정했습니다. 목록을 새로고침해 주세요.")
     if row["archived"] and patch != {"archived": False}:
         raise Problem(409, "먼저 보관함에서 복원하세요.")
-    values = {**dict(row), **patch}
+    values = {**dict(row), **patch, **window(patch, at, row)}
     if "target" in patch:
         values["target"] = destination(values["target"], settings)
     # Restoring takes an explicit second action to resume traffic.
     if patch.get("archived") is True or row["archived"]:
         values["paused"] = True
     db.execute(
-        """UPDATE links SET title=?,target=?,tag=?,paused=?,expires=?,archived=?,updated=?,version=version+1
+        """UPDATE links SET title=?,target=?,tag=?,paused=?,starts=?,expires=?,archived=?,updated=?,version=version+1
         WHERE code=?""",
         (
             values["title"],
             values["target"],
             values["tag"],
             values["paused"],
+            values["starts"],
             values["expires"],
             values["archived"],
             at,
@@ -181,11 +209,20 @@ def change(db, settings, code, version, patch, at):
     return find(db, code)
 
 
+class Scheduled(Problem):
+    def __init__(self, starts):
+        self.starts = starts
+        super().__init__(404, "아직 공개 전입니다.")
+
+
 def follow(db, settings, code, *, count):
     with transaction(db, write=count):
         at = now()
         row = find(db, code)
-        if state(row, at) != "active":
+        status = state(row, at)
+        if status == "scheduled":
+            raise Scheduled(row["starts"])
+        if status != "active":
             raise Problem(410, "이 링크는 현재 사용할 수 없습니다.")
         try:
             target = destination(row["target"], settings)
@@ -222,7 +259,8 @@ def catalog(db, settings, q, category, tag, order, limit, offset):
     filters = {
         "all": "archived=0",
         "archived": "archived=1",
-        "active": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at)",
+        "active": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND (starts IS NULL OR starts<=:at)",
+        "scheduled": "archived=0 AND paused=0 AND (expires IS NULL OR expires>:at) AND starts>:at",
         "paused": "archived=0 AND paused=1 AND (expires IS NULL OR expires>:at)",
         "expired": "archived=0 AND expires IS NOT NULL AND expires<=:at",
     }
@@ -230,6 +268,7 @@ def catalog(db, settings, q, category, tag, order, limit, offset):
         "recent": "created DESC, rowid DESC",
         "popular": "clicks DESC,created DESC,rowid DESC",
         "expires": "expires IS NULL,expires,code",
+        "starts": "starts IS NULL OR starts<=:at,starts,code",
     }
     params = {"at": at, "q": q.strip().lower(), "tag": tag, "limit": limit, "offset": offset}
     clause = (
@@ -253,7 +292,15 @@ def catalog(db, settings, q, category, tag, order, limit, offset):
         )
         items = [detail(row, settings, at) for row in records]
         tags = [r[0] for r in db.execute("SELECT DISTINCT tag FROM links WHERE tag<>'' ORDER BY tag")]
+        next_change = db.execute(
+            """SELECT MIN(boundary) FROM (
+               SELECT MIN(starts) AS boundary FROM links WHERE archived=0 AND paused=0 AND starts>:at
+               UNION ALL
+               SELECT MIN(expires) FROM links WHERE archived=0 AND expires>:at)""",
+            params,
+        ).fetchone()[0]
         return {
+            "refresh_after": None if next_change is None else next_change - at,
             "items": items,
             "count": count,
             "counts": counts,

@@ -27,7 +27,7 @@ import {
 
 import { linkDialogs, linkTitle } from "./link-dialogs.js";
 
-let account, items, dialogs, activeLoad, searchTimer;
+let account, items, dialogs, activeLoad, searchTimer, statusTimer;
 const pageSize = 12;
 const query = { q: "", status: "all", tag: "", order: "recent", offset: 0, limit: pageSize };
 const password = (name = "password", existing = false) =>
@@ -62,7 +62,8 @@ function welcome() {
       form(
         setup ? "링크 관리 시작" : "로그인",
         async (values) => {
-          if (setup && values.repeat !== values.password) throw Error("비밀번호가 일치하지 않습니다.");
+          if (setup && values.repeat !== values.password)
+            throw Error("비밀번호가 일치하지 않습니다.");
           await post("account/" + (setup ? "setup" : "login"), { password: values.password });
           location.replace("/");
         },
@@ -114,7 +115,21 @@ function linkRow(b) {
     "div",
     "state",
     badge(b.status),
-    b.expires ? el("small", "hint", dateText(b.expires) + " 만료") : null,
+    b.status === "scheduled"
+      ? el(
+          "small",
+          "hint",
+          new Date(b.starts).toLocaleString("ko-KR", {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+          }),
+        )
+      : b.expires
+        ? el("small", "hint", dateText(b.expires) + " 만료")
+        : null,
   );
   const controls = row(
     button("복사", () => copy(b.url), "copy", "copy", label + " 링크 복사"),
@@ -135,7 +150,13 @@ function draw() {
     el(
       "section",
       "metric",
-      el("div", "numbers", el("h2", "", icon(symbol), title), el("strong", "", count(value)), extra),
+      el(
+        "div",
+        "numbers",
+        el("h2", "", icon(symbol), title),
+        el("strong", "", count(value)),
+        extra,
+      ),
     );
   const week = days.reduce((a, d) => a + d.clicks, 0);
   const trending = card("최근 7일 이동", week, "chart", el("small", "", "오늘 포함 · UTC"));
@@ -154,7 +175,7 @@ function draw() {
   const pills = $("#filters");
   pills.hidden = archived;
   pills.replaceChildren(
-    ...["all", "active", "paused", "expired"].map((s) => {
+    ...["all", "active", "scheduled", "paused", "expired"].map((s) => {
       const n = button(
         (s === "all" ? "전체" : statusNames[s]) + " " + count(counts[s]),
         () => filter({ status: s }),
@@ -165,7 +186,10 @@ function draw() {
     }),
   );
   const tag = $("#tag");
-  tag.replaceChildren(new Option("모든 태그", ""), ...items.tags.map((t) => new Option("#" + t, t)));
+  tag.replaceChildren(
+    new Option("모든 태그", ""),
+    ...items.tags.map((t) => new Option("#" + t, t)),
+  );
   if (query.tag && !items.tags.includes(query.tag)) tag.add(new Option("#" + query.tag, query.tag));
   tag.value = query.tag;
   $("#results").textContent = "링크 " + count(items.count) + "개";
@@ -233,6 +257,7 @@ function draw() {
   }
 }
 async function load() {
+  clearTimeout(statusTimer);
   clearTimeout(searchTimer);
   activeLoad?.abort();
   const current = new AbortController();
@@ -247,6 +272,15 @@ async function load() {
     }
     items = results;
     draw();
+    // Compare against server time. The redirect handler always enforces the actual boundary.
+    if (items.refresh_after != null)
+      statusTimer = setTimeout(
+        () =>
+          load().catch((error) => {
+            if (!dialog.open) notice(error.message, true);
+          }),
+        Math.min(2147483647, items.refresh_after * 1000 + 100),
+      );
   } catch (e) {
     if (!current.signal.aborted) throw e;
   } finally {
@@ -303,6 +337,7 @@ function workspace() {
   search.setAttribute("aria-label", "링크 검색");
   search.id = "search";
   search.oninput = () => {
+    clearTimeout(statusTimer);
     clearTimeout(searchTimer);
     activeLoad?.abort();
     query.q = search.value;
@@ -317,6 +352,7 @@ function workspace() {
     [
       ["recent", "최신순"],
       ["popular", "이동 많은 순"],
+      ["starts", "공개 예정순"],
       ["expires", "만료 임박순"],
     ],
     "recent",

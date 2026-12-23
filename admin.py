@@ -63,7 +63,7 @@ def main():
     settings = Settings.load()
     if args.cmd != "setup" and not settings.db.is_file():
         raise SystemExit("데이터베이스 경로를 확인하세요.")
-    if args.cmd == "setup":
+    if args.cmd == "setup" or (args.cmd == "import-legacy" and args.apply):
         data.initialize(settings.db)
     with data.connect(settings.db) as db:
         check(db)

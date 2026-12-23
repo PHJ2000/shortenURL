@@ -179,3 +179,15 @@ def test_export_detects_changed_value_despite_same_count(migration):
     with pytest.raises(ValueError, match="두 번"):
         export_redis.export(Changing(), settings, target)
     assert not target.exists()
+
+
+def test_legacy_resume_does_not_skip_a_scheduled_destination(migration):
+    settings, path = migration
+    with data.connect(settings.db) as db:
+        legacy.transfer(db, settings, path, apply=True)
+        future = data.now() + 60
+        db.execute("UPDATE links SET starts=? WHERE code='AbC9-z'", (future,))
+        for options in ({"verify": True}, {"apply": True, "skip_identical": True}):
+            with pytest.raises(ValueError, match="공개 시각"):
+                legacy.transfer(db, settings, path, **options)
+        assert data.find(db, "AbC9-z")["starts"] == future

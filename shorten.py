@@ -2,7 +2,7 @@ import hashlib
 import ipaddress
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from config import Settings, hostname
@@ -93,11 +93,16 @@ def destination(raw: str, settings: Settings) -> str:
     return result
 
 
-def deadline(value: datetime | None, now: int) -> int | None:
+def deadline(value: datetime | None, now: int, *, label="만료") -> int | None:
     if value is None:
         return None
     if not value.tzinfo or int(value.timestamp()) <= now:
-        raise ValueError("만료 시각은 현재보다 뒤여야 합니다.")
+        raise ValueError(f"{label} 시각은 현재보다 뒤여야 합니다.")
+    try:
+        # Keep the UTC response and the KST visitor notice representable.
+        value.astimezone(UTC) + timedelta(hours=9)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{label} 시각을 확인하세요.") from None
     return int(value.timestamp())
 
 

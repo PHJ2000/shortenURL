@@ -31,6 +31,25 @@ export function linkDialogs({ account, tags, reset, load }) {
     const local = new Date(iso);
     return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   }
+  function timeField(title, field, hint) {
+    const clear = button(
+      title + " 지우기",
+      () => {
+        // WebKit may keep the old segmented date invalid until blur.
+        field.type = "text";
+        field.value = "";
+        field.type = "datetime-local";
+        clear.hidden = true;
+      },
+      "subtle",
+    );
+    const sync = () => {
+      clear.hidden = !field.value && !field.validity.badInput;
+    };
+    field.addEventListener("input", sync);
+    sync();
+    return el("div", "time-field", label(title + " · 선택", field, hint), clear);
+  }
   function editor(item = null) {
     const target = input("target", "url", item?.target || "", {
       placeholder: "https://example.com/…",
@@ -61,24 +80,35 @@ export function linkDialogs({ account, tags, reset, load }) {
     choices.id = "tags";
     for (const text of tags()) choices.append(new Option(text, text));
     tag.setAttribute("list", "tags");
-    const expiry = input("expires", "datetime-local", localTime(item?.expires), { required: false });
+    const start = input("starts", "datetime-local", localTime(item?.starts), { required: false });
+    const expiry = input("expires", "datetime-local", localTime(item?.expires), {
+      required: false,
+    });
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     let latest, key;
     const body = form(
       item ? "변경 저장" : "링크 만들기",
       async (data) => {
-        const expires = data.expires ? new Date(data.expires).toISOString() : null;
-        if (expires && localTime(expires) !== data.expires)
-          throw Error("존재하지 않는 현지 시각입니다. 시간을 다시 선택하세요.");
-        if (item && data.expires === localTime(item.expires)) delete data.expires;
-        else data.expires = expires;
+        for (const key of ["starts", "expires"]) {
+          if (item && data[key] === localTime(item[key])) {
+            delete data[key];
+            continue;
+          }
+          const value = data[key] ? new Date(data[key]).toISOString() : null;
+          if (value && localTime(value) !== data[key])
+            throw Error("존재하지 않는 현지 시각입니다. 시간을 다시 선택하세요.");
+          data[key] = value;
+        }
         const snap = JSON.stringify(data);
         if (latest !== snap) {
           key = crypto.randomUUID();
           latest = snap;
         }
         const saved = item
-          ? await api(codeUrl(item.code), { method: "PATCH", data: { ...data, version: item.version } })
+          ? await api(codeUrl(item.code), {
+              method: "PATCH",
+              data: { ...data, version: item.version },
+            })
           : await post("links", data, key);
         if (!item) reset();
         open(item ? "변경을 저장했습니다" : "짧은 링크를 만들었습니다", share(saved));
@@ -96,7 +126,20 @@ export function linkDialogs({ account, tags, reset, load }) {
         : label("짧은 주소 · 선택", alias, "영문 대소문자, 숫자, - 또는 _를 사용한 3~48자"),
       el("div", "fields", label("이름 · 선택", title), label("태그 · 선택", tag)),
       choices,
-      label("만료 시각 · 선택", expiry, "비우면 만료되지 않습니다. 기기 시간대 · " + zone),
+      el(
+        "div",
+        "fields",
+        timeField("공개 시각", start, "비우면 즉시 공개"),
+        timeField("만료 시각", expiry, "비우면 기한 없음"),
+      ),
+      el(
+        "small",
+        "hint",
+        "기기 시간대 · " +
+          zone +
+          " · 공개 전에는 방문자에게 공개 예정 시각만 보입니다." +
+          (item?.paused ? " 중지 상태에서는 직접 재개해야 합니다." : ""),
+      ),
     );
     open(item ? "링크 수정" : "새 링크", body);
   }
@@ -104,11 +147,16 @@ export function linkDialogs({ account, tags, reset, load }) {
     const picture = el("img", "qr");
     picture.src = "/api/" + codeUrl(b.code) + "/qr.svg";
     picture.alt = "단축 주소 QR 코드";
-    const note = trusted(b)
-      ? account.local
-        ? "로컬 주소입니다. 이 주소와 QR 코드는 서버를 실행 중인 PC에서만 열립니다."
-        : "공유 전에 미리보기로 목적지를 확인하세요."
-      : "사용 중인 링크만 열 수 있습니다. 상태와 만료 시각을 확인하세요.";
+    const note =
+      b.status === "scheduled"
+        ? fullDate(b.starts) +
+          "부터 연결됩니다. " +
+          (account.local ? "현재는 이 PC 전용 QR입니다." : "지금 QR을 저장할 수 있습니다.")
+        : trusted(b)
+          ? account.local
+            ? "로컬 주소입니다. 이 주소와 QR 코드는 서버를 실행 중인 PC에서만 열립니다."
+            : "공유 전에 미리보기로 목적지를 확인하세요."
+          : "사용 중인 링크만 열 수 있습니다. 상태와 만료 시각을 확인하세요.";
     return stack(
       el("p", "short-line", b.url),
       row(
@@ -130,7 +178,10 @@ export function linkDialogs({ account, tags, reset, load }) {
     );
   }
   async function modify(b, change) {
-    await api(codeUrl(b.code), { method: "PATCH", data: { version: b.version, ...change } });
+    const saved = await api(codeUrl(b.code), {
+      method: "PATCH",
+      data: { version: b.version, ...change },
+    });
     dialog.close();
     await load();
     notice(
@@ -140,7 +191,11 @@ export function linkDialogs({ account, tags, reset, load }) {
           ? "중지 상태로 복원했습니다."
           : change.paused
             ? "이동을 일시 중지했습니다."
-            : "이동을 다시 시작했습니다.",
+            : saved.status === "scheduled"
+              ? fullDate(saved.starts) + "에 공개할 예정입니다."
+              : saved.status === "expired"
+                ? "이미 만료되었습니다."
+                : "이동을 다시 시작했습니다.",
     );
   }
   function confirmChange(b, action) {
@@ -212,6 +267,7 @@ export function linkDialogs({ account, tags, reset, load }) {
           "생성 " +
             fullDate(b.created) +
             " · " +
+            (b.starts ? fullDate(b.starts) + " 공개 · " : "") +
             (b.expires ? fullDate(b.expires) + " 만료" : "만료 없음") +
             (b.tag ? " · #" + b.tag : ""),
         ),

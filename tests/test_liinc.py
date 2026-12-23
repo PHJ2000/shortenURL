@@ -277,3 +277,103 @@ def test_desk_assets_and_health_take_precedence_over_public_codes(client):
     assert old.status_code == 405
     assert old.headers["allow"] == "POST"
     assert client.get("/api/links").json()["count"] == 0
+
+
+def test_publication_window_hides_target_until_boundary_and_rechecks_at_expiry(client, monkeypatch):
+    instant = data.now()
+    monkeypatch.setattr(data, "now", lambda: instant)
+    start = datetime.fromtimestamp(instant + 60, UTC)
+    end = start + timedelta(minutes=10)
+    key = {"Idempotency-Key": "schedule-example-01"}
+    payload = {**FORM, "starts": start.isoformat(), "expires": end.isoformat()}
+    public = "/Winter-26"
+    route = "/api/links" + public
+    assert client.post("/api/links", headers=key, json=payload).json()["status"] == "scheduled"
+    svg = client.get(route + "/qr.svg")
+    assert svg.status_code == 200
+    instant += 59
+    for method in [client.head, client.get]:
+        for path in (public, public + "+"):
+            hidden = method(path)
+            assert hidden.status_code == 404
+            assert hidden.headers["cache-control"] == "no-store"
+            assert "location" not in hidden.headers
+            assert "example.org" not in hidden.text and FORM["title"] not in hidden.text
+    assert "한국 시각" in client.get(public).text
+    assert client.get("/api/links?status=active").json()["count"] == 0
+    assert client.get("/api/links?status=scheduled").json()["count"] == 1
+    assert client.get(route).json()["clicks"] == 0
+    instant += 1
+    assert client.post("/api/links", headers=key, json=payload).status_code == 200
+    assert client.head(public).status_code == 302
+    assert client.get(public + "+").status_code == 200
+    assert client.get(route).json()["clicks"] == 0
+    assert client.get(public).status_code == 302
+    assert client.get(route + "/qr.svg").content == svg.content
+    assert client.get("/api/links?status=scheduled").json()["count"] == 0
+    assert client.get(route).json()["status"] == "active"
+    instant += 600
+    assert client.get(public).status_code == 410
+    assert client.get(route).json()["status"] == "expired"
+    assert client.get(route).json()["clicks"] == 1
+    assert client.post("/api/links", headers=key, json=payload).status_code == 200
+
+
+def test_schedule_can_be_cleared_or_paused_and_validates_the_merged_interval(client, monkeypatch):
+    now = data.now()
+    monkeypatch.setattr(data, "now", lambda: now)
+    start = datetime.fromtimestamp(now + 3600, UTC)
+    when = start.isoformat()
+    later = (start + timedelta(hours=1)).isoformat()
+    for invalid in [
+        {"starts": "2026-01-05T12:00:00"},
+        {"starts": datetime.fromtimestamp(now, UTC).isoformat()},
+        {"starts": when, "expires": when},
+        {"starts": later, "expires": when},
+        {"starts": "9999-12-31T23:59:59Z"},
+    ]:
+        assert client.post("/api/links", json={**FORM, **invalid}).status_code == 422
+    route = "/api/links/Winter-26"
+    assert client.post("/api/links", json={**FORM, "starts": when, "expires": later}).status_code == 201
+    for patch in [{"starts": later}, {"expires": when}]:
+        assert client.patch(route, json={"version": 1, **patch}).status_code == 422
+    assert client.patch(route, json={"version": 1, "paused": True}).json()["status"] == "paused"
+    assert client.get("/Winter-26").status_code == 410
+    assert client.patch(route, json={"version": 2, "paused": False}).json()["status"] == "scheduled"
+    assert client.patch(route, json={"version": 3, "starts": None}).json()["status"] == "active"
+    assert client.patch(route, json={"version": 3, "starts": when}).status_code == 409
+    assert client.patch(route, json={"version": 4, "starts": when}).json()["status"] == "scheduled"
+    assert client.patch(route, json={"version": 5, "archived": True}).json()["status"] == "archived"
+    now += 3601
+    assert client.patch(route, json={"version": 6, "archived": False}).json()["status"] == "paused"
+    assert client.get("/Winter-26+").status_code == 410
+    assert client.patch(route, json={"version": 7, "paused": False}).json()["status"] == "active"
+
+
+def test_scheduled_order_case_and_backup(client, settings, tmp_path):
+    start = datetime.fromtimestamp(data.now() + 1800, UTC)
+    for i in (3, 1, 4, 2):
+        assert (
+            client.post(
+                "/api/links",
+                json={
+                    **FORM,
+                    "code": "spring" + str(i),
+                    "starts": (start + timedelta(minutes=i)).isoformat(),
+                },
+            ).status_code
+            == 201
+        )
+    client.post("/api/links", json=FORM)
+    response = client.get("/api/links?status=scheduled&order=starts&limit=2&offset=1&tag=시즌").json()
+    assert response["count"] == 4
+    assert [b["code"] for b in response["items"]] == ["spring2", "spring3"]
+    assert response["counts"]["all"] == 5
+    out = tmp_path / "scheduled.db"
+    with data.connect(settings.db) as db:
+        admin.backup(db, out)
+    data.initialize(out)
+    with data.connect(out) as db:
+        assert not db.execute("SELECT * FROM sessions").fetchall()
+        assert data.find(db, "spring2")["starts"] == int(start.timestamp()) + 120
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2

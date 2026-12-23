@@ -552,6 +552,18 @@ button.visits {
   background: #e0f6ec;
   color: #126747;
 }
+.time-field {
+  min-width: 0;
+}
+.time-field .subtle {
+  min-height: 34px;
+  margin-top: 4px;
+  font-size: 0.86rem;
+}
+.scheduled {
+  background: #e4ecff;
+  color: #234a91;
+}
 .paused {
   background: #fff1d5;
   color: #8b4a04;
