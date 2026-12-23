@@ -26,6 +26,7 @@ import {
 } from "./common.js";
 
 import { linkDialogs, linkTitle } from "./link-dialogs.js";
+import { printDesk } from "./qr-sheet.js";
 
 let account, items, dialogs, activeLoad, searchTimer, statusTimer;
 const pageSize = 12;
@@ -384,7 +385,7 @@ function workspace() {
   root.replaceChildren(
     split(
       intro,
-      button("새 링크", () => dialogs.editor(), "primary", "add"),
+      row(printDesk(account, () => items?.items || []), button("새 링크", () => dialogs.editor(), "primary", "add")),
     ),
     overview,
     board,

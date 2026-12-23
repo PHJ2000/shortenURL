@@ -377,3 +377,67 @@ def test_scheduled_order_case_and_backup(client, settings, tmp_path):
         assert not db.execute("SELECT * FROM sessions").fetchall()
         assert data.find(db, "spring2")["starts"] == int(start.timestamp()) + 120
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_sheet_is_private_snapshot_of_public_aliases_only(client, settings, monkeypatch):
+    instant = data.now()
+    monkeypatch.setattr(data, "now", lambda: instant)
+    starts = datetime.fromtimestamp(instant + 10, UTC)
+    client.post("/api/links", json=FORM)
+    other = {
+        **FORM,
+        "code": "winter-26",
+        "starts": starts.isoformat(),
+        "expires": (starts + timedelta(minutes=1)).isoformat(),
+    }
+    assert client.post("/api/links", json=other).status_code == 201
+    payload = {
+        "base": settings.base,
+        "links": [{"code": name, "version": 1} for name in ("winter-26", "Winter-26")],
+    }
+    with browser(settings) as guest:
+        assert guest.post("/api/print-sheet", json=payload).status_code == 401
+    reply = client.post("/api/print-sheet", json=payload)
+    assert reply.status_code == 200 and reply.headers["cache-control"] == "no-store"
+    assert not any(t in reply.text for t in ("example.org", "겨울 신제품", "시즌"))
+    cards = reply.json()["cards"]
+    assert [card["code"] for card in cards] == ["winter-26", "Winter-26"]
+    assert [card["status"] for card in cards] == ["scheduled", "active"]
+    assert cards[0]["rows"] != cards[1]["rows"]
+    for card in cards:
+        assert set(card) == {"rows", "code", "status"}
+        rows = card["rows"]
+        assert len(rows) > 28 and all(len(r) == len(rows) for r in rows)
+        assert all(set(r) == {"0"} for r in rows[:4] + rows[-4:])
+        assert all(r.startswith("0000") and r.endswith("0000") for r in rows)
+    instant += 10
+    published = client.post("/api/print-sheet", json=payload).json()["cards"]
+    assert published[0]["status"] == "active" and published[0]["rows"] == cards[0]["rows"]
+    instant += 60
+    response = client.post("/api/print-sheet", json=payload)
+    assert response.status_code == 409 and "cards" not in response.json()
+    assert client.get("/api/links").json()["total_clicks"] == 0
+
+
+def test_sheet_rejects_modified_paused_archived_and_overfull_requests(client, settings):
+    client.post("/api/links", json=FORM)
+    first = {"code": FORM["code"], "version": 1}
+
+    def export(links, base=settings.base):
+        return client.post("/api/print-sheet", json={"base": base, "links": links})
+
+    for links in (
+        [],
+        [first, first],
+        [{**first, "version": True}],
+        [{**first, "extra": 1}],
+        [{"code": f"link-{n}", "version": 1} for n in range(13)],
+    ):
+        assert export(links).status_code == 422
+    assert export([first], "https://old.example.org").status_code == 409
+    assert export([{**first, "code": "absent"}]).status_code == 404
+    for n, patch in enumerate([{"title": "수정함"}, {"paused": True}, {"archived": True}], start=1):
+        result = client.patch("/api/links/" + FORM["code"], json={"version": n, **patch})
+        assert result.status_code == 200
+        assert export([{**first, "version": n}]).status_code == 409
+        assert export([{**first, "version": n + 1}]).status_code == (200 if n == 1 else 409)

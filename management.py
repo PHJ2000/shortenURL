@@ -37,6 +37,20 @@ class Form(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class PrintLink(Form):
+    code: str = Field(min_length=3, max_length=48, pattern=r"^[A-Za-z0-9_-]+$")
+    version: int = Field(ge=1, strict=True)
+
+
+class Sheet(Form):
+    base: str = Field(min_length=1, max_length=300)
+    links: list[PrintLink] = Field(min_length=1, max_length=12)
+
+
+def qr_code(config, code):
+    return segno.make_qr(config.base + "/" + code, error="m")
+
+
 class NewLink(Form):
     target: str = Field(min_length=1, max_length=4096, validation_alias=AliasChoices("target", "url"))
     title: str = Field("", max_length=100)
@@ -180,11 +194,38 @@ def management_router(config: Settings):
             row = data.change(db, config, code, payload.version, patch, at)
         return data.detail(row, config, at)
 
+    @router.post("/api/print-sheet")
+    def print_sheet(db: Admin, payload: Sheet):
+        # Confirm all selections in one read snapshot. A server URL change also
+        # invalidates a preview, even when no individual record was edited.
+        if payload.base != config.base:
+            raise Problem(409, "짧은 주소의 도메인이 바뀌었습니다. 화면을 다시 여세요.")
+        if len({item.code for item in payload.links}) != len(payload.links):
+            raise Problem(422, "같은 링크는 수량으로 지정하세요.")
+        cards = []
+        with data.transaction(db, write=False):
+            at = data.now()
+            for item in payload.links:
+                row = data.find(db, item.code)
+                state = data.state(row, at)
+                if row["version"] != item.version or state not in ("active", "scheduled"):
+                    raise Problem(
+                        409, f"/{item.code} 상태나 내용이 바뀌었습니다. 새로고침 후 다시 담으세요."
+                    )
+                cards.append({"code": item.code, "status": state})
+        # Generate symbols outside the DB transaction. Include the quiet zone.
+        for card in cards:
+            card["rows"] = [
+                "".join("1" if cell else "0" for cell in row)
+                for row in qr_code(config, card["code"]).matrix_iter(border=4)
+            ]
+        return {"cards": cards}
+
     @router.get("/api/links/{code}/qr.svg")
     def qr(code: str, db: Admin):
         row = data.find(db, code)
         out = io.BytesIO()
-        segno.make_qr(config.base + "/" + row["code"], error="m").save(
+        qr_code(config, row["code"]).save(
             out, kind="svg", scale=8, border=4, light="white", dark="black", xmldecl=False
         )
         return Response(

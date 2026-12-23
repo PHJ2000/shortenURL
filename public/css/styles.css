@@ -1073,3 +1073,92 @@ dialog > .split {
     font-size: 0.82rem;
   }
 }
+
+.qr-picks {
+  max-height: min(44dvh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline: 4px;
+}
+.qr-pick {
+  border-top: 1px solid var(--border);
+  padding-block: 13px;
+}
+.qr-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.qr-toggle input {
+  width: 20px;
+  height: 20px;
+  min-height: auto;
+  accent-color: var(--ink);
+  flex-shrink: 0;
+  margin: 0;
+}
+.qr-alias {
+  display: grid;
+  gap: 3px;
+  margin-right: auto;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+.qr-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6em;
+  gap: 12px;
+  margin-top: 12px;
+}
+.qr-warning {
+  background: #fff4df;
+  color: #663806;
+  border-radius: 10px;
+  font-size: 0.92rem;
+  padding: 10px 14px;
+}
+.qr-preview {
+  background: var(--bg, #f7f4fa);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+.qr-preview svg, #qr-output svg {
+  width: 100%;
+  height: auto;
+  fill: #000;
+  stroke: none;
+  stroke-linecap: butt;
+  stroke-width: 1;
+  letter-spacing: normal;
+  max-height: 45dvh;
+}
+#qr-output {
+  display: none;
+}
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+  body:has(#qr-output), html:has(#qr-output) {
+    padding: 0;
+    margin: 0;
+    overflow: visible;
+    background: #fff;
+  }
+  body:has(#qr-output) > :not(#qr-output), body:has(#qr-output) dialog::backdrop {
+    display: none !important;
+  }
+  #qr-output {
+    display: block;
+    line-height: 0;
+  }
+  #qr-output svg {
+    width: 210mm;
+    height: 296.8mm;
+    max-height: none;
+    break-inside: avoid;
+  }
+}
